@@ -3,7 +3,10 @@ import cors from 'cors';
 import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
-import { neon } from '@neondatabase/serverless';
+import { neon, neonConfig } from '@neondatabase/serverless';
+import axios from 'axios';
+import https from 'https';
+import { initAuthTables, createAuthRoutes, requireAuth, AuthenticatedRequest } from './auth';
 
 // Load environment variables
 dotenv.config();
@@ -38,6 +41,14 @@ interface Activity {
   syncedAt?: string;
 }
 
+interface CachedOsmRoute {
+  lat: number;
+  lng: number;
+  areaName: string;
+  routes: any[];
+  createdAt: string;
+}
+
 // ─── Neon Client & Setup ──────────────────────────────────────────────────────
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -45,8 +56,28 @@ let sql: any = null;
 
 if (databaseUrl && databaseUrl !== 'your-database-url') {
   try {
-    sql = neon(databaseUrl);
-    console.log('🔌 Neon client initialized successfully.');
+    const agent = new https.Agent({ family: 4 });
+    neonConfig.fetchFunction = async (url: string, init?: any) => {
+      const res = await axios({
+        url,
+        method: init?.method || 'POST',
+        headers: init?.headers,
+        data: init?.body,
+        httpsAgent: agent,
+        validateStatus: () => true,
+      });
+      return {
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        statusText: res.statusText,
+        json: async () => res.data,
+        text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data)),
+      } as any;
+    };
+
+    const cleanUrl = databaseUrl.replace('-pooler.', '.').split('?')[0];
+    sql = neon(cleanUrl);
+    console.log('🔌 Neon client initialized successfully over IPv4.');
   } catch (err: any) {
     console.error('⚠️ Failed to initialize Neon client:', err.message);
   }
@@ -58,6 +89,7 @@ if (databaseUrl && databaseUrl !== 'your-database-url') {
 
 const DATA_DIR = path.join(__dirname, '../data');
 const DATA_FILE = path.join(DATA_DIR, 'activities.json');
+const OSM_ROUTES_FILE = path.join(DATA_DIR, 'osm_routes.json');
 
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
@@ -67,6 +99,343 @@ if (!fs.existsSync(DATA_DIR)) {
 // Initialize data file if it doesn't exist
 if (!fs.existsSync(DATA_FILE)) {
   fs.writeFileSync(DATA_FILE, JSON.stringify({ activities: [] }, null, 2));
+}
+
+// Initialize OSM routes cache file if it doesn't exist
+if (!fs.existsSync(OSM_ROUTES_FILE)) {
+  fs.writeFileSync(OSM_ROUTES_FILE, JSON.stringify({ cachedRoutes: [] }, null, 2));
+}
+
+const TERRITORIES_FILE = path.join(DATA_DIR, 'territories.json');
+if (!fs.existsSync(TERRITORIES_FILE)) {
+  fs.writeFileSync(TERRITORIES_FILE, JSON.stringify({ territories: [] }, null, 2));
+}
+
+const ADMIN_DATA_FILE = path.join(DATA_DIR, 'admin_data.json');
+if (!fs.existsSync(ADMIN_DATA_FILE)) {
+  fs.writeFileSync(
+    ADMIN_DATA_FILE,
+    JSON.stringify(
+      {
+        landing_settings: {
+          launch_days_left: 18,
+          spots_claimed: 4231,
+          total_spots: 5000,
+          founding_price: 49,
+          early_bird_price: 4,
+          announcement_text:
+            '🚀 Founding member pricing ends when we launch — reserve now, lock the rate forever',
+        },
+        reservations: [
+          {
+            id: 'res_1',
+            name: 'Jordan Reed',
+            email: 'jordan@example.com',
+            plan_name: 'Founding Athlete',
+            price: '$49',
+            status: 'Confirmed',
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 'res_2',
+            name: 'Marcus King',
+            email: 'marcus@example.com',
+            plan_name: 'Early Bird',
+            price: '$4/mo',
+            status: 'Confirmed',
+            created_at: new Date(Date.now() - 86400000).toISOString(),
+          },
+        ],
+        reviews: [
+          {
+            id: 'rev_1',
+            author_name: 'Jordan R.',
+            author_role: 'Beta tester · Marathoner',
+            avatar_initials: 'JR',
+            avatar_color: '#CCFF00',
+            quote:
+              'Reserved a founding spot the day it opened. The segment leaderboards alone are worth it.',
+            rating: 5,
+            is_published: true,
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 'rev_2',
+            author_name: 'Marcus K.',
+            author_role: 'Triathlete',
+            avatar_initials: 'MK',
+            avatar_color: '#4C8DFF',
+            quote:
+              'The live route heatmap and safety location sharing give my family total peace of mind.',
+            rating: 5,
+            is_published: true,
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 'rev_3',
+            author_name: 'David A.',
+            author_role: 'Trail Runner',
+            avatar_initials: 'DA',
+            avatar_color: '#F87171',
+            quote:
+              'Cleanest UI of any running app I have used. Fast, zero bloat, pure performance telemetry.',
+            rating: 5,
+            is_published: true,
+            created_at: new Date().toISOString(),
+          },
+        ],
+      },
+      null,
+      2
+    )
+  );
+}
+
+function readLocalAdminData() {
+  try {
+    const raw = fs.readFileSync(ADMIN_DATA_FILE, 'utf8');
+    return JSON.parse(raw);
+  } catch (e: any) {
+    return { landing_settings: {}, reservations: [], reviews: [] };
+  }
+}
+
+function writeLocalAdminData(data: any) {
+  try {
+    fs.writeFileSync(ADMIN_DATA_FILE, JSON.stringify(data, null, 2));
+  } catch (e: any) {
+    console.error('Error writing local admin data:', e.message);
+  }
+}
+
+async function initAdminTables(sqlClient: any) {
+  if (!sqlClient) return;
+  try {
+    console.log('🛠️  Checking/creating admin tables in Neon DB...');
+    await sqlClient`
+      CREATE TABLE IF NOT EXISTS landing_settings (
+        key TEXT PRIMARY KEY,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `;
+
+    await sqlClient`
+      CREATE TABLE IF NOT EXISTS waitlist_reservations (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT,
+        email TEXT NOT NULL,
+        plan_name TEXT DEFAULT 'Waitlist',
+        price TEXT DEFAULT '$0',
+        status TEXT DEFAULT 'Confirmed',
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `;
+
+    await sqlClient`
+      CREATE UNIQUE INDEX IF NOT EXISTS waitlist_reservations_email_idx ON waitlist_reservations (LOWER(email));
+    `;
+
+    await sqlClient`
+      CREATE TABLE IF NOT EXISTS reviews (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        author_name TEXT NOT NULL,
+        author_role TEXT NOT NULL,
+        avatar_initials TEXT NOT NULL,
+        avatar_color TEXT DEFAULT '#CCFF00',
+        quote TEXT NOT NULL,
+        rating INTEGER DEFAULT 5,
+        is_published BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `;
+
+    const settingsCheck = await sqlClient`SELECT COUNT(*) as count FROM landing_settings;`;
+    if (parseInt(settingsCheck[0].count) === 0) {
+      await sqlClient`
+        INSERT INTO landing_settings (key, value) VALUES
+        ('launch_days_left', '18'::jsonb),
+        ('spots_claimed', '4231'::jsonb),
+        ('total_spots', '5000'::jsonb),
+        ('founding_price', '49'::jsonb),
+        ('early_bird_price', '4'::jsonb),
+        ('announcement_text', '"🚀 Founding member pricing ends when we launch — reserve now, lock the rate forever"'::jsonb)
+      `;
+      console.log('  ✅ Initialized default landing_settings in Neon DB.');
+    }
+
+    const reviewsCheck = await sqlClient`SELECT COUNT(*) as count FROM reviews;`;
+    if (parseInt(reviewsCheck[0].count) === 0) {
+      await sqlClient`
+        INSERT INTO reviews (author_name, author_role, avatar_initials, avatar_color, quote, rating, is_published) VALUES
+        ('Jordan R.', 'Beta tester · Marathoner', 'JR', '#CCFF00', 'Reserved a founding spot the day it opened. The segment leaderboards alone are worth it.', 5, true),
+        ('Marcus K.', 'Triathlete', 'MK', '#4C8DFF', 'The live route heatmap and safety location sharing give my family total peace of mind.', 5, true),
+        ('David A.', 'Trail Runner', 'DA', '#F87171', 'Cleanest UI of any running app I have used. Fast, zero bloat, pure performance telemetry.', 5, true)
+      `;
+      console.log('  ✅ Initialized default reviews in Neon DB.');
+    }
+
+    console.log('  ✅ Admin tables initialized successfully in Neon DB.');
+  } catch (err: any) {
+    console.error('⚠️  Admin tables init failed:', err.message);
+  }
+}
+
+// ─── Territory Seed Data & Helpers ───────────────────────────────────────────
+
+const DEFAULT_TERRITORIES = [
+  {
+    id: 't_malegaon_fort',
+    name: 'Malegaon Fort Sector',
+    city: 'Malegaon',
+    color: '#CCFF00',
+    center_lat: 20.5537,
+    center_lng: 74.5312,
+    polygon_json: [
+      [20.557, 74.526],
+      [20.558, 74.535],
+      [20.550, 74.536],
+      [20.549, 74.527],
+    ],
+    current_owner_id: 'user_you',
+    current_owner_name: 'You',
+    total_runs: 14,
+    last_captured_at: new Date().toISOString(),
+  },
+  {
+    id: 't_malegaon_college',
+    name: 'College Road Circuit',
+    city: 'Malegaon',
+    color: '#00E5FF',
+    center_lat: 20.5612,
+    center_lng: 74.5385,
+    polygon_json: [
+      [20.565, 74.532],
+      [20.566, 74.542],
+      [20.557, 74.543],
+      [20.556, 74.533],
+    ],
+    current_owner_id: 'user_rohan',
+    current_owner_name: 'Rohan_M',
+    total_runs: 9,
+    last_captured_at: new Date(Date.now() - 3600000 * 5).toISOString(),
+  },
+  {
+    id: 't_malegaon_girna',
+    name: 'Girna Riverfront Trail',
+    city: 'Malegaon',
+    color: '#A78BFA',
+    center_lat: 20.5480,
+    center_lng: 74.5240,
+    polygon_json: [
+      [20.552, 74.518],
+      [20.551, 74.529],
+      [20.544, 74.528],
+      [20.543, 74.519],
+    ],
+    current_owner_id: 'user_priya',
+    current_owner_name: 'Priya_Runner',
+    total_runs: 7,
+    last_captured_at: new Date(Date.now() - 3600000 * 12).toISOString(),
+  },
+  {
+    id: 't_malegaon_camp',
+    name: 'Camp Ridge Loop',
+    city: 'Malegaon',
+    color: '#FF5722',
+    center_lat: 20.5680,
+    center_lng: 74.5200,
+    polygon_json: [
+      [20.572, 74.515],
+      [20.573, 74.525],
+      [20.564, 74.526],
+      [20.563, 74.516],
+    ],
+    current_owner_id: 'user_karan',
+    current_owner_name: 'Karan_Speed',
+    total_runs: 5,
+    last_captured_at: new Date(Date.now() - 3600000 * 24).toISOString(),
+  },
+  {
+    id: 't_mumbai_marine',
+    name: 'Marine Drive Bay',
+    city: 'Mumbai',
+    color: '#CCFF00',
+    center_lat: 18.9438,
+    center_lng: 72.8230,
+    polygon_json: [
+      [18.948, 72.818],
+      [18.949, 72.827],
+      [18.939, 72.828],
+      [18.938, 72.819],
+    ],
+    current_owner_id: 'user_you',
+    current_owner_name: 'You',
+    total_runs: 18,
+    last_captured_at: new Date().toISOString(),
+  },
+];
+
+function readLocalTerritories(): any[] {
+  try {
+    const raw = fs.readFileSync(TERRITORIES_FILE, 'utf8');
+    const data = JSON.parse(raw);
+    if (!data.territories || data.territories.length === 0) {
+      fs.writeFileSync(TERRITORIES_FILE, JSON.stringify({ territories: DEFAULT_TERRITORIES }, null, 2));
+      return DEFAULT_TERRITORIES;
+    }
+    return data.territories;
+  } catch (e: any) {
+    return DEFAULT_TERRITORIES;
+  }
+}
+
+function writeLocalTerritories(territories: any[]): void {
+  try {
+    fs.writeFileSync(TERRITORIES_FILE, JSON.stringify({ territories }, null, 2));
+  } catch (e: any) {
+    console.error('Error writing local territories:', e.message);
+  }
+}
+
+async function initTerritoriesTable(sqlClient: any) {
+  if (!sqlClient) return;
+  try {
+    console.log('🛠️  Checking/creating territories table in Neon DB...');
+    await sqlClient`
+      CREATE TABLE IF NOT EXISTS territories (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        city TEXT NOT NULL,
+        color TEXT NOT NULL,
+        center_lat DOUBLE PRECISION NOT NULL,
+        center_lng DOUBLE PRECISION NOT NULL,
+        polygon_json JSONB NOT NULL,
+        current_owner_id TEXT DEFAULT 'user_you',
+        current_owner_name TEXT DEFAULT 'You',
+        total_runs INTEGER DEFAULT 1,
+        last_captured_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `;
+    await sqlClient`CREATE INDEX IF NOT EXISTS idx_territories_city ON territories (city);`;
+
+    const countRes = await sqlClient`SELECT COUNT(*) as count FROM territories;`;
+    if (parseInt(countRes[0].count) === 0) {
+      for (const t of DEFAULT_TERRITORIES) {
+        await sqlClient`
+          INSERT INTO territories (
+            id, name, city, color, center_lat, center_lng, polygon_json, current_owner_id, current_owner_name, total_runs
+          ) VALUES (
+            ${t.id}, ${t.name}, ${t.city}, ${t.color}, ${t.center_lat}, ${t.center_lng}, ${JSON.stringify(t.polygon_json)}::jsonb, ${t.current_owner_id}, ${t.current_owner_name}, ${t.total_runs}
+          );
+        `;
+      }
+      console.log('  ✅ Seeded default territories in Neon DB.');
+    }
+    console.log('  ✅ Territories table initialized in Neon DB.');
+  } catch (err: any) {
+    console.error('⚠️ Territories table init failed:', err.message);
+  }
 }
 
 // ─── Data Access Helpers ──────────────────────────────────────────────────────
@@ -84,6 +453,25 @@ function readLocalActivities(): Activity[] {
 
 function writeLocalActivities(activities: Activity[]): void {
   fs.writeFileSync(DATA_FILE, JSON.stringify({ activities }, null, 2));
+}
+
+function readLocalOsmRoutes(): CachedOsmRoute[] {
+  try {
+    const raw = fs.readFileSync(OSM_ROUTES_FILE, 'utf8');
+    const data = JSON.parse(raw);
+    return data.cachedRoutes || [];
+  } catch (e: any) {
+    console.error('Error reading local OSM routes cache:', e.message);
+    return [];
+  }
+}
+
+function writeLocalOsmRoutes(cachedRoutes: CachedOsmRoute[]): void {
+  try {
+    fs.writeFileSync(OSM_ROUTES_FILE, JSON.stringify({ cachedRoutes }, null, 2));
+  } catch (e: any) {
+    console.error('Error writing local OSM routes cache:', e.message);
+  }
 }
 
 // Map database row to app model
@@ -158,6 +546,87 @@ async function saveActivityToDb(activity: Activity): Promise<void> {
   writeLocalActivities(local);
 }
 
+// ─── OSM Route Cache Helpers ──────────────────────────────────────────────────
+
+async function getCachedRoutes(lat: number, lng: number): Promise<any[] | null> {
+  const distanceThresholdKm = 0.5; // 500 meters threshold
+
+  const distanceKm = (lat1: number, lon1: number, lat2: number, lon2: number) => {
+    const R = 6371;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+              Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+  };
+
+  if (sql) {
+    try {
+      const rows = await sql`
+        SELECT * FROM osm_routes
+        WHERE lat BETWEEN ${lat - 0.01} AND ${lat + 0.01}
+          AND lng BETWEEN ${lng - 0.01} AND ${lng + 0.01}
+      `;
+      for (const row of rows) {
+        const d = distanceKm(lat, lng, Number(row.lat), Number(row.lng));
+        if (d < distanceThresholdKm) {
+          console.log(`🎯 Cache HIT in Neon DB for lat:${lat}, lng:${lng} (Distance: ${d.toFixed(3)}km)`);
+          return typeof row.routes_json === 'string' ? JSON.parse(row.routes_json) : row.routes_json;
+        }
+      }
+    } catch (err: any) {
+      console.error('Neon osm_routes select failed, falling back to local file:', err.message);
+    }
+  }
+
+  // Local file cache lookup
+  const local = readLocalOsmRoutes();
+  for (const item of local) {
+    const d = distanceKm(lat, lng, item.lat, item.lng);
+    if (d < distanceThresholdKm) {
+      console.log(`🎯 Cache HIT in local JSON file for lat:${lat}, lng:${lng} (Distance: ${d.toFixed(3)}km)`);
+      return item.routes;
+    }
+  }
+
+  return null;
+}
+
+async function saveCachedRoutes(lat: number, lng: number, areaName: string, routes: any[]): Promise<void> {
+  if (sql) {
+    try {
+      await sql`
+        INSERT INTO osm_routes (
+          lat, lng, area_name, routes_json
+        ) VALUES (
+          ${lat}, ${lng}, ${areaName}, ${JSON.stringify(routes)}
+        )
+      `;
+      console.log(`💾 Cached ${routes.length} OSM routes in Neon DB.`);
+      return;
+    } catch (err: any) {
+      console.error('Neon saveCachedRoutes failed, trying local file:', err.message);
+    }
+  }
+
+  // Local file cache write
+  const local = readLocalOsmRoutes();
+  local.push({
+    lat,
+    lng,
+    areaName,
+    routes,
+    createdAt: new Date().toISOString()
+  });
+  if (local.length > 100) {
+    local.shift(); // Evict oldest
+  }
+  writeLocalOsmRoutes(local);
+  console.log(`💾 Cached ${routes.length} OSM routes locally in JSON file.`);
+}
+
 // ─── Middleware ──────────────────────────────────────────────────────────────
 
 app.use(cors());
@@ -182,6 +651,571 @@ app.get('/api/health', async (req: Request, res: Response) => {
     databaseConnected: sql !== null,
     activitiesCount: all.length,
   });
+});
+
+// ─── Auth Routes ──────────────────────────────────────────────────────────────
+
+const authHandlers = createAuthRoutes(sql);
+app.post('/api/auth/signup', authHandlers.signup);
+app.post('/api/auth/login', authHandlers.login);
+app.get('/api/auth/me', requireAuth, authHandlers.getMe);
+app.get('/api/auth/check-username', authHandlers.checkUsername);
+app.put('/api/auth/profile', requireAuth, authHandlers.updateProfile);
+
+// ─── Public Landing & Admin API Endpoints ─────────────────────────────────────
+
+// Public: Get Landing Page Data (Settings & Published Reviews)
+app.get('/api/public/landing-settings', async (req: Request, res: Response) => {
+  try {
+    let settingsObj: any = {};
+    let reviewsList: any[] = [];
+
+    if (sql) {
+      const settingsRows = await sql`SELECT key, value FROM landing_settings;`;
+      settingsRows.forEach((r: any) => {
+        let val = r.value;
+        if (typeof val === 'string') {
+          try { val = JSON.parse(val); } catch(e){}
+        }
+        settingsObj[r.key] = val;
+      });
+      reviewsList = await sql`SELECT * FROM reviews WHERE is_published = TRUE ORDER BY created_at DESC;`;
+    } else {
+      const localAdmin = readLocalAdminData();
+      settingsObj = localAdmin.landing_settings || {};
+      reviewsList = (localAdmin.reviews || []).filter((r: any) => r.is_published);
+    }
+
+    const cleanNumber = (val: any, fallback: number) => {
+      const num = Number(val);
+      return isNaN(num) ? fallback : num;
+    };
+    const cleanString = (val: any, fallback: string) => {
+      if (!val) return fallback;
+      return String(val).replace(/^"|"$/g, '');
+    };
+
+    res.json({
+      launchDaysLeft: cleanNumber(settingsObj.launch_days_left, 18),
+      spotsClaimed: cleanNumber(settingsObj.spots_claimed, 4231),
+      totalSpots: cleanNumber(settingsObj.total_spots, 5000),
+      foundingPrice: cleanNumber(settingsObj.founding_price, 49),
+      earlyBirdPrice: cleanNumber(settingsObj.early_bird_price, 4),
+      announcementText: cleanString(
+        settingsObj.announcement_text,
+        '🚀 Founding member pricing ends when we launch — reserve now, lock the rate forever'
+      ),
+      reviews: reviewsList,
+    });
+  } catch (err: any) {
+    console.error('Error fetching public landing settings:', err.message);
+    res.status(500).json({ error: 'Failed to load landing data' });
+  }
+});
+
+// Public: Submit Reservation / Waitlist
+app.post('/api/public/reserve', async (req: Request, res: Response) => {
+  try {
+    const { name, email, planName, price } = req.body;
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email is required' });
+    }
+
+    const cleanEmail = String(email).trim().toLowerCase();
+
+    let reservation: any = null;
+    let newSpotsClaimed = 4231;
+
+    if (sql) {
+      // Check for duplicate email in Neon DB
+      const existing = await sql`SELECT id FROM waitlist_reservations WHERE LOWER(email) = ${cleanEmail};`;
+      if (existing && existing.length > 0) {
+        return res.status(400).json({ error: 'This email is already registered on the waitlist.' });
+      }
+
+      const inserted = await sql`
+        INSERT INTO waitlist_reservations (name, email, plan_name, price, status)
+        VALUES (${name || 'Anonymous'}, ${cleanEmail}, ${planName || 'Waitlist'}, ${price || '$0'}, 'Confirmed')
+        RETURNING *;
+      `;
+      reservation = inserted[0];
+
+      // Increment spots claimed
+      await sql`
+        INSERT INTO landing_settings (key, value)
+        VALUES ('spots_claimed', '4232'::jsonb)
+        ON CONFLICT (key) DO UPDATE SET value = (COALESCE((landing_settings.value::text)::int, 4231) + 1)::text::jsonb;
+      `;
+      const currentSpots = await sql`SELECT value FROM landing_settings WHERE key = 'spots_claimed';`;
+      if (currentSpots.length > 0) newSpotsClaimed = Number(currentSpots[0].value);
+    } else {
+      const localAdmin = readLocalAdminData();
+      const exists = (localAdmin.reservations || []).some(
+        (r: any) => r.email && String(r.email).trim().toLowerCase() === cleanEmail
+      );
+      if (exists) {
+        return res.status(400).json({ error: 'This email is already registered on the waitlist.' });
+      }
+
+      reservation = {
+        id: 'res_' + Date.now(),
+        name: name || 'Anonymous',
+        email: cleanEmail,
+        plan_name: planName || 'Waitlist',
+        price: price || '$0',
+        status: 'Confirmed',
+        created_at: new Date().toISOString(),
+      };
+      localAdmin.reservations.unshift(reservation);
+      localAdmin.landing_settings.spots_claimed = (localAdmin.landing_settings.spots_claimed || 4231) + 1;
+      newSpotsClaimed = localAdmin.landing_settings.spots_claimed;
+      writeLocalAdminData(localAdmin);
+    }
+
+    res.json({ success: true, reservation, spotsClaimed: newSpotsClaimed });
+  } catch (err: any) {
+    if (err.code === '23505' || (err.message && err.message.includes('unique'))) {
+      return res.status(400).json({ error: 'This email is already registered on the waitlist.' });
+    }
+    console.error('Error recording reservation:', err.message);
+    res.status(500).json({ error: 'Failed to record reservation' });
+  }
+});
+
+// Admin: Get Dashboard Overall Stats
+app.get('/api/admin/stats', async (req: Request, res: Response) => {
+  try {
+    let usersCount = 0;
+    let reservationsCount = 0;
+    let spotsClaimed = 4231;
+    let totalSpots = 5000;
+    let launchDaysLeft = 18;
+    let activitiesCount = 0;
+
+    if (sql) {
+      const uRes = await sql`SELECT COUNT(*) as count FROM users;`;
+      usersCount = parseInt(uRes[0].count);
+
+      const rRes = await sql`SELECT COUNT(*) as count FROM waitlist_reservations;`;
+      reservationsCount = parseInt(rRes[0].count);
+
+      const aRes = await sql`SELECT COUNT(*) as count FROM activities;`;
+      activitiesCount = parseInt(aRes[0].count);
+
+      const sRes = await sql`SELECT key, value FROM landing_settings;`;
+      sRes.forEach((r: any) => {
+        if (r.key === 'spots_claimed') spotsClaimed = Number(r.value);
+        if (r.key === 'total_spots') totalSpots = Number(r.value);
+        if (r.key === 'launch_days_left') launchDaysLeft = Number(r.value);
+      });
+    } else {
+      const localAdmin = readLocalAdminData();
+      usersCount = 12;
+      reservationsCount = (localAdmin.reservations || []).length;
+      spotsClaimed = localAdmin.landing_settings.spots_claimed || 4231;
+      totalSpots = localAdmin.landing_settings.total_spots || 5000;
+      launchDaysLeft = localAdmin.landing_settings.launch_days_left || 18;
+      activitiesCount = readLocalActivities().length;
+    }
+
+    res.json({
+      usersCount,
+      reservationsCount,
+      spotsClaimed,
+      totalSpots,
+      launchDaysLeft,
+      activitiesCount,
+      databaseConnected: sql !== null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch admin stats' });
+  }
+});
+
+// Admin: Landing Settings CRUD
+app.get('/api/admin/landing-settings', async (req: Request, res: Response) => {
+  try {
+    if (sql) {
+      const rows = await sql`SELECT key, value FROM landing_settings;`;
+      const dict: any = {};
+      rows.forEach((r: any) => (dict[r.key] = r.value));
+      return res.json(dict);
+    }
+    const local = readLocalAdminData();
+    res.json(local.landing_settings || {});
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch settings' });
+  }
+});
+
+app.put('/api/admin/landing-settings', async (req: Request, res: Response) => {
+  try {
+    const settings = req.body;
+    if (sql) {
+      for (const [key, val] of Object.entries(settings)) {
+        await sql`
+          INSERT INTO landing_settings (key, value, updated_at)
+          VALUES (${key}, ${JSON.stringify(val)}::jsonb, NOW())
+          ON CONFLICT (key) DO UPDATE SET value = ${JSON.stringify(val)}::jsonb, updated_at = NOW();
+        `;
+      }
+    } else {
+      const local = readLocalAdminData();
+      local.landing_settings = { ...local.landing_settings, ...settings };
+      writeLocalAdminData(local);
+    }
+    res.json({ success: true, settings });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to update settings' });
+  }
+});
+
+// Admin: Reservations CRUD
+app.get('/api/admin/reservations', async (req: Request, res: Response) => {
+  try {
+    if (sql) {
+      const rows = await sql`SELECT * FROM waitlist_reservations ORDER BY created_at DESC;`;
+      return res.json(rows);
+    }
+    const local = readLocalAdminData();
+    res.json(local.reservations || []);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch reservations' });
+  }
+});
+
+app.post('/api/admin/reservations', async (req: Request, res: Response) => {
+  try {
+    const { name, email, plan_name, price, status } = req.body;
+    if (sql) {
+      const rows = await sql`
+        INSERT INTO waitlist_reservations (name, email, plan_name, price, status)
+        VALUES (${name || 'Anonymous'}, ${email}, ${plan_name || 'Waitlist'}, ${price || '$0'}, ${status || 'Confirmed'})
+        RETURNING *;
+      `;
+      return res.json(rows[0]);
+    }
+    const local = readLocalAdminData();
+    const newRes = {
+      id: 'res_' + Date.now(),
+      name: name || 'Anonymous',
+      email,
+      plan_name: plan_name || 'Waitlist',
+      price: price || '$0',
+      status: status || 'Confirmed',
+      created_at: new Date().toISOString(),
+    };
+    local.reservations.unshift(newRes);
+    writeLocalAdminData(local);
+    res.json(newRes);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to add reservation' });
+  }
+});
+
+app.put('/api/admin/reservations/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { status, plan_name, price } = req.body;
+    if (sql) {
+      const rows = await sql`
+        UPDATE waitlist_reservations
+        SET status = COALESCE(${status}, status),
+            plan_name = COALESCE(${plan_name}, plan_name),
+            price = COALESCE(${price}, price)
+        WHERE id = ${id}::uuid
+        RETURNING *;
+      `;
+      return res.json(rows[0]);
+    }
+    const local = readLocalAdminData();
+    const index = local.reservations.findIndex((r: any) => r.id === id);
+    if (index >= 0) {
+      local.reservations[index] = { ...local.reservations[index], ...req.body };
+      writeLocalAdminData(local);
+      return res.json(local.reservations[index]);
+    }
+    res.status(404).json({ error: 'Reservation not found' });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to update reservation' });
+  }
+});
+
+app.delete('/api/admin/reservations/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (sql) {
+      await sql`DELETE FROM waitlist_reservations WHERE id = ${id}::uuid;`;
+    } else {
+      const local = readLocalAdminData();
+      local.reservations = local.reservations.filter((r: any) => r.id !== id);
+      writeLocalAdminData(local);
+    }
+    res.json({ success: true, id });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to delete reservation' });
+  }
+});
+
+// Admin: Reviews CRUD
+app.get('/api/admin/reviews', async (req: Request, res: Response) => {
+  try {
+    if (sql) {
+      const rows = await sql`SELECT * FROM reviews ORDER BY created_at DESC;`;
+      return res.json(rows);
+    }
+    const local = readLocalAdminData();
+    res.json(local.reviews || []);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch reviews' });
+  }
+});
+
+app.post('/api/admin/reviews', async (req: Request, res: Response) => {
+  try {
+    const { author_name, author_role, avatar_initials, avatar_color, quote, rating, is_published } = req.body;
+    if (sql) {
+      const rows = await sql`
+        INSERT INTO reviews (author_name, author_role, avatar_initials, avatar_color, quote, rating, is_published)
+        VALUES (${author_name}, ${author_role}, ${avatar_initials || 'VR'}, ${avatar_color || '#CCFF00'}, ${quote}, ${rating || 5}, ${is_published ?? true})
+        RETURNING *;
+      `;
+      return res.json(rows[0]);
+    }
+    const local = readLocalAdminData();
+    const newRev = {
+      id: 'rev_' + Date.now(),
+      author_name,
+      author_role,
+      avatar_initials: avatar_initials || 'VR',
+      avatar_color: avatar_color || '#CCFF00',
+      quote,
+      rating: rating || 5,
+      is_published: is_published ?? true,
+      created_at: new Date().toISOString(),
+    };
+    local.reviews.unshift(newRev);
+    writeLocalAdminData(local);
+    res.json(newRev);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to add review' });
+  }
+});
+
+app.put('/api/admin/reviews/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { author_name, author_role, quote, rating, is_published } = req.body;
+    if (sql) {
+      const rows = await sql`
+        UPDATE reviews
+        SET author_name = COALESCE(${author_name}, author_name),
+            author_role = COALESCE(${author_role}, author_role),
+            quote = COALESCE(${quote}, quote),
+            rating = COALESCE(${rating}, rating),
+            is_published = COALESCE(${is_published}, is_published)
+        WHERE id = ${id}::uuid
+        RETURNING *;
+      `;
+      return res.json(rows[0]);
+    }
+    const local = readLocalAdminData();
+    const index = local.reviews.findIndex((r: any) => r.id === id);
+    if (index >= 0) {
+      local.reviews[index] = { ...local.reviews[index], ...req.body };
+      writeLocalAdminData(local);
+      return res.json(local.reviews[index]);
+    }
+    res.status(404).json({ error: 'Review not found' });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to update review' });
+  }
+});
+
+app.delete('/api/admin/reviews/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (sql) {
+      await sql`DELETE FROM reviews WHERE id = ${id}::uuid;`;
+    } else {
+      const local = readLocalAdminData();
+      local.reviews = local.reviews.filter((r: any) => r.id !== id);
+      writeLocalAdminData(local);
+    }
+    res.json({ success: true, id });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to delete review' });
+  }
+});
+
+// ─── Territory & City Conquest Endpoints ─────────────────────────────────────
+
+// GET /api/territories?city=Malegaon
+app.get('/api/territories', async (req: Request, res: Response) => {
+  try {
+    const city = req.query.city as string;
+    let list: any[] = [];
+
+    if (sql) {
+      if (city) {
+        list = await sql`SELECT * FROM territories WHERE LOWER(city) = LOWER(${city}) ORDER BY name ASC;`;
+      } else {
+        list = await sql`SELECT * FROM territories ORDER BY city ASC, name ASC;`;
+      }
+    } else {
+      const all = readLocalTerritories();
+      if (city) {
+        list = all.filter((t: any) => t.city.toLowerCase() === city.toLowerCase());
+      } else {
+        list = all;
+      }
+    }
+
+    const formatted = list.map((t: any) => ({
+      id: t.id,
+      name: t.name,
+      city: t.city,
+      color: t.color,
+      centerLat: Number(t.center_lat ?? t.centerLat),
+      centerLng: Number(t.center_lng ?? t.centerLng),
+      polygon: typeof t.polygon_json === 'string' ? JSON.parse(t.polygon_json) : (t.polygon_json ?? t.polygon),
+      currentOwnerId: t.current_owner_id ?? t.currentOwnerId,
+      currentOwnerName: t.current_owner_name ?? t.currentOwnerName,
+      totalRuns: Number(t.total_runs ?? t.totalRuns ?? 1),
+      lastCapturedAt: t.last_captured_at ?? t.lastCapturedAt,
+    }));
+
+    res.json({ success: true, territories: formatted });
+  } catch (err: any) {
+    console.error('Error fetching territories:', err.message);
+    res.status(500).json({ error: 'Failed to fetch territories' });
+  }
+});
+
+// GET /api/territories/leaderboard?city=Malegaon
+app.get('/api/territories/leaderboard', async (req: Request, res: Response) => {
+  try {
+    const city = (req.query.city as string) || 'Malegaon';
+    let territoriesList: any[] = [];
+
+    if (sql) {
+      territoriesList = await sql`SELECT * FROM territories WHERE LOWER(city) = LOWER(${city});`;
+    } else {
+      const all = readLocalTerritories();
+      territoriesList = all.filter((t: any) => t.city.toLowerCase() === city.toLowerCase());
+    }
+
+    const leaderMap: Record<string, { name: string; capturedCount: number; totalRuns: number; color: string }> = {};
+
+    territoriesList.forEach((t: any) => {
+      const ownerName = t.current_owner_name ?? t.currentOwnerName ?? 'Runner';
+      const runs = Number(t.total_runs ?? t.totalRuns ?? 1);
+      const color = t.color || '#CCFF00';
+
+      if (!leaderMap[ownerName]) {
+        leaderMap[ownerName] = { name: ownerName, capturedCount: 0, totalRuns: 0, color };
+      }
+      leaderMap[ownerName].capturedCount += 1;
+      leaderMap[ownerName].totalRuns += runs;
+    });
+
+    const leaderboard = Object.values(leaderMap).sort((a, b) => b.capturedCount - a.capturedCount || b.totalRuns - a.totalRuns);
+
+    res.json({
+      city,
+      totalTerritories: territoriesList.length,
+      leaderboard: leaderboard.map((item, index) => ({
+        rank: index + 1,
+        ...item
+      }))
+    });
+  } catch (err: any) {
+    console.error('Error fetching city leaderboard:', err.message);
+    res.status(500).json({ error: 'Failed to fetch city leaderboard' });
+  }
+});
+
+// POST /api/territories/claim
+app.post('/api/territories/claim', async (req: Request, res: Response) => {
+  try {
+    const { territoryId, ownerId, ownerName } = req.body;
+    if (!territoryId) {
+      return res.status(400).json({ error: 'territoryId is required' });
+    }
+
+    const newOwnerId = ownerId || 'user_you';
+    const newOwnerName = ownerName || 'You';
+    const nowIso = new Date().toISOString();
+
+    let updatedTerritory: any = null;
+
+    if (sql) {
+      const updated = await sql`
+        UPDATE territories
+        SET current_owner_id = ${newOwnerId},
+            current_owner_name = ${newOwnerName},
+            total_runs = total_runs + 1,
+            last_captured_at = NOW()
+        WHERE id = ${territoryId}
+        RETURNING *;
+      `;
+      if (updated.length > 0) updatedTerritory = updated[0];
+    } else {
+      const all = readLocalTerritories();
+      const idx = all.findIndex((t: any) => t.id === territoryId);
+      if (idx >= 0) {
+        all[idx].current_owner_id = newOwnerId;
+        all[idx].current_owner_name = newOwnerName;
+        all[idx].total_runs = (all[idx].total_runs || 1) + 1;
+        all[idx].last_captured_at = nowIso;
+        writeLocalTerritories(all);
+        updatedTerritory = all[idx];
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `Territory successfully claimed by ${newOwnerName}!`,
+      territory: updatedTerritory
+    });
+  } catch (err: any) {
+    console.error('Error claiming territory:', err.message);
+    res.status(500).json({ error: 'Failed to claim territory' });
+  }
+});
+
+// Admin: Get Registered Users
+app.get('/api/admin/users', async (req: Request, res: Response) => {
+  try {
+    if (sql) {
+      const rows = await sql`
+        SELECT id, email, display_name, username, has_completed_onboarding, profile_data, created_at
+        FROM users
+        ORDER BY created_at DESC;
+      `;
+      return res.json(rows);
+    }
+    res.json([
+      {
+        id: 'usr_1',
+        email: 'runner1@velocity.com',
+        display_name: 'Alex Rivera',
+        username: 'arivera',
+        has_completed_onboarding: true,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 'usr_2',
+        email: 'cyclist99@velocity.com',
+        display_name: 'Elena Rostova',
+        username: 'erostova',
+        has_completed_onboarding: true,
+        created_at: new Date(Date.now() - 172800000).toISOString(),
+      },
+    ]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch registered users' });
+  }
 });
 
 // Get all activities
@@ -328,7 +1362,7 @@ app.get('/api/stats', async (req: Request, res: Response) => {
   const runs = activities.filter(a => a.type === 'run');
   const cycles = activities.filter(a => a.type === 'cycle');
 
-  // Fastest 5K (run activities with distance >= 5km)
+  // Fastest 5K
   let fastest5k = null;
   const fiveKRuns = runs.filter(a => a.distanceKm >= 5);
   if (fiveKRuns.length > 0) {
@@ -439,6 +1473,287 @@ app.get('/api/stats/weekly', async (req: Request, res: Response) => {
   });
 });
 
+// Dynamic OSM Snapped Routes fetch endpoint with backend caching
+app.get('/api/routes', async (req: Request, res: Response) => {
+  const latVal = parseFloat(req.query.lat as string);
+  const lngVal = parseFloat(req.query.lng as string);
+  const areaName = (req.query.areaName as string) || 'Local Area';
+
+  if (isNaN(latVal) || isNaN(lngVal)) {
+    return res.status(400).json({ error: 'lat and lng must be valid numbers' });
+  }
+
+  try {
+    // 1. Try cache lookup first
+    const cached = await getCachedRoutes(latVal, lngVal);
+    if (cached) {
+      return res.json({ routes: cached });
+    }
+
+    // 2. Fetch live routes from OSM Overpass mirrors
+    const routes = await fetchRealOSMRoutesBackend(latVal, lngVal, areaName);
+    if (routes && routes.length > 0) {
+      await saveCachedRoutes(latVal, lngVal, areaName, routes);
+      return res.json({ routes });
+    }
+
+    res.status(404).json({ error: 'No vehicle roads found in this area' });
+  } catch (err: any) {
+    console.error('Error serving /api/routes:', err.message);
+    res.status(500).json({ error: 'Internal server error fetching OSM routes' });
+  }
+});
+
+// ─── OSM Route Fetching Backend Engine ───────────────────────────────────────
+
+const fetchWithTimeout = async (url: string, options: any, timeoutMs: number) => {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    clearTimeout(id);
+    return response;
+  } catch (err) {
+    clearTimeout(id);
+    throw err;
+  }
+};
+
+async function fetchFromMirrorBackend(url: string, query: string, timeoutMs: number): Promise<any[]> {
+  try {
+    const response = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'data=' + encodeURIComponent(query)
+    }, timeoutMs);
+
+    if (!response.ok) {
+      throw new Error(`Mirror ${url} returned status ${response.status}`);
+    }
+
+    const data = await response.json() as any;
+    if (!data || !data.elements || data.elements.length === 0) {
+      throw new Error(`Mirror ${url} returned no elements`);
+    }
+
+    const ways = data.elements
+      .filter((el: any) => el.type === 'way' && el.geometry && el.geometry.length >= 2)
+      .map((el: any) => ({
+        id: el.id,
+        coords: el.geometry.map((pt: any) => [pt.lat, pt.lon] as [number, number]),
+        name: el.tags?.name || 'Local Street'
+      }));
+
+    if (ways.length < 3) {
+      throw new Error(`Mirror ${url} returned too few ways (${ways.length})`);
+    }
+    return ways;
+  } catch (err: any) {
+    throw err;
+  }
+}
+
+async function fetchRealOSMRoutesBackend(lat: number, lng: number, areaName: string): Promise<any[] | null> {
+  const radii = [1000, 2000, 3500];
+
+  const endpoints = [
+    'https://overpass.osm.ch/api/interpreter',
+    'https://overpass-api.de/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass.nchc.org.tw/api/interpreter'
+  ];
+
+  for (const radius of radii) {
+    const query = `[out:json][timeout:10];
+way(around:${radius}, ${lat}, ${lng})["highway"~"^(residential|tertiary|secondary|primary|unclassified|service)$"];
+out geom;`;
+
+    try {
+      console.log(`[OSM Engine] Querying all OSM mirrors in parallel at ${lat}, ${lng} radius ${radius}m`);
+      const ways = await Promise.any(
+        endpoints.map(url => fetchFromMirrorBackend(url, query, 5000))
+      );
+
+      const distanceMeters = (c1: [number, number], c2: [number, number]) => {
+        const dLat = (c2[0] - c1[0]) * 111320;
+        const dLng = (c2[1] - c1[1]) * 111320 * Math.cos(c1[0] * Math.PI / 180);
+        return Math.sqrt(dLat * dLat + dLng * dLng);
+      };
+
+      const buildPath = (targetLengthKm: number, startWayIndex: number) => {
+        const path: [number, number][] = [];
+        const visitedWays = new Set<number>();
+        
+        let currentWay = ways[startWayIndex];
+        path.push(...currentWay.coords);
+        visitedWays.add(startWayIndex);
+
+        let currentLengthMeters = 0;
+        for (let i = 0; i < path.length - 1; i++) {
+          currentLengthMeters += distanceMeters(path[i], path[i+1]);
+        }
+
+        const targetMeters = targetLengthKm * 1000;
+        let iterations = 0;
+
+        while (currentLengthMeters < targetMeters && iterations < 35) {
+          iterations++;
+          const lastPt = path[path.length - 1];
+          let bestNextWayIdx = -1;
+          let bestDistance = Infinity;
+          let reverseCoords = false;
+
+          for (let wIdx = 0; wIdx < ways.length; wIdx++) {
+            if (visitedWays.has(wIdx)) continue;
+            const w = ways[wIdx];
+            
+            const dStart = distanceMeters(lastPt, w.coords[0]);
+            if (dStart < 45 && dStart < bestDistance) {
+              bestDistance = dStart;
+              bestNextWayIdx = wIdx;
+              reverseCoords = false;
+            }
+
+            const dEnd = distanceMeters(lastPt, w.coords[w.coords.length - 1]);
+            if (dEnd < 45 && dEnd < bestDistance) {
+              bestDistance = dEnd;
+              bestNextWayIdx = wIdx;
+              reverseCoords = true;
+            }
+          }
+
+          if (bestNextWayIdx !== -1) {
+            const nextWay = ways[bestNextWayIdx];
+            visitedWays.add(bestNextWayIdx);
+            const coordsToAdd = reverseCoords ? [...nextWay.coords].reverse() : nextWay.coords;
+            path.push(...coordsToAdd.slice(1));
+            for (let i = 0; i < coordsToAdd.length - 1; i++) {
+              currentLengthMeters += distanceMeters(coordsToAdd[i], coordsToAdd[i+1]);
+            }
+          } else {
+            let closestWayIdx = -1;
+            let minJump = Infinity;
+            let reverseJump = false;
+
+            for (let wIdx = 0; wIdx < ways.length; wIdx++) {
+              if (visitedWays.has(wIdx)) continue;
+              const w = ways[wIdx];
+              const dStart = distanceMeters(lastPt, w.coords[0]);
+              const dEnd = distanceMeters(lastPt, w.coords[w.coords.length - 1]);
+
+              if (dStart < minJump) {
+                minJump = dStart;
+                closestWayIdx = wIdx;
+                reverseJump = false;
+              }
+              if (dEnd < minJump) {
+                minJump = dEnd;
+                closestWayIdx = wIdx;
+                reverseJump = true;
+              }
+            }
+
+            if (closestWayIdx !== -1 && minJump < 350) {
+              const nextWay = ways[closestWayIdx];
+              visitedWays.add(closestWayIdx);
+              const coordsToAdd = reverseJump ? [...nextWay.coords].reverse() : nextWay.coords;
+              path.push(...coordsToAdd);
+              currentLengthMeters += minJump;
+              for (let i = 0; i < coordsToAdd.length - 1; i++) {
+                currentLengthMeters += distanceMeters(coordsToAdd[i], coordsToAdd[i+1]);
+              }
+            } else {
+              break;
+            }
+          }
+        }
+
+        if (path.length > 3 && distanceMeters(path[path.length - 1], path[0]) < 500) {
+          path.push(path[0]);
+        }
+
+        return {
+          path,
+          lengthKm: currentLengthMeters / 1000
+        };
+      };
+
+      const ts = Date.now();
+      const routes: any[] = [];
+      
+      let closestToCenterIdx = 0;
+      let minDist = Infinity;
+      ways.forEach((w: any, idx: number) => {
+        const d = distanceMeters([lat, lng], w.coords[0]);
+        if (d < minDist) {
+          minDist = d;
+          closestToCenterIdx = idx;
+        }
+      });
+
+      // Route 1: Snap Run (3-5 km)
+      const route1Data = buildPath(3.8, closestToCenterIdx);
+      routes.push({
+        id: `gen-run-${ts}`,
+        title: `${areaName} Snapped Run`,
+        type: 'run',
+        distance: `${route1Data.lengthKm.toFixed(1)} km`,
+        elevation: `+${Math.round(route1Data.lengthKm * 8)}m`,
+        difficulty: route1Data.lengthKm > 8 ? 'Hard' : route1Data.lengthKm > 5 ? 'Moderate' : 'Easy',
+        rating: 4.8,
+        duration: `${Math.round(route1Data.lengthKm * 5.5)}-${Math.round(route1Data.lengthKm * 6.5)} mins`,
+        startPoint: ways[closestToCenterIdx]?.name || `${areaName} Trailhead`,
+        description: `A snapped running route near ${areaName} following actual paved vehicle streets.`,
+        color: '#2F80ED',
+        coordinates: route1Data.path
+      });
+
+      const startIdx2 = Math.floor(ways.length * 0.3) % ways.length;
+      const route2Data = buildPath(9.5, startIdx2);
+      routes.push({
+        id: `gen-cycle-${ts + 1}`,
+        title: `${areaName} Snapped Ride`,
+        type: 'cycle',
+        distance: `${route2Data.lengthKm.toFixed(1)} km`,
+        elevation: `+${Math.round(route2Data.lengthKm * 12)}m`,
+        difficulty: route2Data.lengthKm > 15 ? 'Hard' : route2Data.lengthKm > 8 ? 'Moderate' : 'Easy',
+        rating: 4.7,
+        duration: `${Math.round(route2Data.lengthKm * 2.5)}-${Math.round(route2Data.lengthKm * 3.5)} mins`,
+        startPoint: ways[startIdx2]?.name || `${areaName} Cycleway`,
+        description: `A snapped road cycling route following residential streets and main road vehicle lanes.`,
+        color: '#FF5722',
+        coordinates: route2Data.path
+      });
+
+      const startIdx3 = Math.floor(ways.length * 0.6) % ways.length;
+      const route3Data = buildPath(6.8, startIdx3);
+      routes.push({
+        id: `gen-trail-${ts + 2}`,
+        title: `${areaName} Snapped Trail`,
+        type: 'run',
+        distance: `${route3Data.lengthKm.toFixed(1)} km`,
+        elevation: `+${Math.round(route3Data.lengthKm * 10)}m`,
+        difficulty: route3Data.lengthKm > 8 ? 'Hard' : route3Data.lengthKm > 5 ? 'Moderate' : 'Easy',
+        rating: 4.9,
+        duration: `${Math.round(route3Data.lengthKm * 5.5)}-${Math.round(route3Data.lengthKm * 6.5)} mins`,
+        startPoint: ways[startIdx3]?.name || `${areaName} Park Road`,
+        description: `A challenging scenic route traversing connected paved vehicle roadways near ${areaName}.`,
+        color: '#10B981',
+        coordinates: route3Data.path
+      });
+
+      if (routes.every(r => r.coordinates.length >= 2)) {
+        return routes;
+      }
+    } catch (err: any) {
+      console.warn(`[OSM Engine] Parallel fetch failed for radius ${radius}m:`, err.message);
+    }
+  }
+
+  return null;
+}
+
 // Start Server
 app.listen(PORT, async () => {
   // Auto table check
@@ -459,7 +1774,26 @@ app.listen(PORT, async () => {
           gps_points JSONB NOT NULL
         )
       `;
-      console.log('  ✅ Neon database table checks passed.');
+      console.log('  ✅ Neon database activities table checks passed.');
+
+      await sql`
+        CREATE TABLE IF NOT EXISTS osm_routes (
+          id SERIAL PRIMARY KEY,
+          lat DOUBLE PRECISION NOT NULL,
+          lng DOUBLE PRECISION NOT NULL,
+          area_name TEXT NOT NULL,
+          routes_json JSONB NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+      `;
+      console.log('  ✅ Neon database osm_routes table checks passed.');
+
+      // Initialize auth tables
+      await initAuthTables(sql);
+      // Initialize admin tables
+      await initAdminTables(sql);
+      // Initialize territories table
+      await initTerritoriesTable(sql);
     } catch (e: any) {
       console.error('  ⚠️ Neon database table check failed:', e.message);
     }
@@ -482,5 +1816,6 @@ app.listen(PORT, async () => {
   console.log(`    DEL  /api/activities/:id    Delete an activity`);
   console.log(`    GET  /api/stats             Aggregated stats`);
   console.log(`    GET  /api/stats/weekly      Weekly chart data`);
+  console.log(`    GET  /api/routes            Fetch cached/dynamic OSM routes`);
   console.log('');
 });
